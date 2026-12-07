@@ -587,3 +587,199 @@ covers the realistic case. Revisit if rejected players spam admin alert feeds.
 ### Not built, by design
 No withdraw/cancel of a pending request; no invite-a-player flow; no leave-or-remove-from-club
 path anywhere in the codebase.
+
+---
+
+# Pickup mode
+
+Everything below came out of building the pickup mode backend
+(`docs/superpowers/specs/2026-12-01-pickup-mode-backend-design.md`,
+`docs/superpowers/plans/2026-12-03-pickup-mode-backend.md`) on branch
+`feat/pickup-mode-backend`. Each item was found by a reviewer, deliberately not fixed, and
+recorded here rather than left in a scratch workspace. Items marked **OWNER** need a decision
+from the project owner; the rest are judgement calls already made, recorded so they can be
+revisited.
+
+## Security
+
+### `getMatchById` is unauthenticated, and `organiser.phone` is still exposed
+`getMatchById` (`graphql/resolvers/Play/Queries.js`) takes no `context`, so anyone who can reach
+the API can read it with no token. The roster phone leak was closed in `d0e7de8` (`withoutPhone`
+on `playersHome`/`playersAway`, `is_deleted` filter on the no-team branch, `[]` for PICKUP), but
+**`getMatchById(id){ organiser { phone } }` still returns a real phone number with no token** —
+verified live on 2026-12-07. Pre-existing on all 57 matches, so this branch did not create it.
+
+Two independent fixes: one `withoutPhone` on the `organiser` resolver closes the field; requiring
+a viewer on `getMatchById` closes the class. The client selects `organiser{phone}`
+(`ballers/src/screens/Games/GamesQueries.ts:49`) but never reads it, and the only phone render in
+the client is `Profile.tsx`, fed by `getPlayerBasicDetails` — a different query. So redaction is
+safe on the current client.
+
+**OWNER.** *Raised 2026-12-07.*
+
+### `addPlayerToMatch` has no PICKUP guard
+`removePlayerFromMatch` was made to refuse PICKUP matches in `d0e7de8` (it let a player dodge the
+`LATE_DROP` and leave `removed_by` null, defeating the rejoin guard). Its sibling
+`addPlayerToMatch` has no such guard, and its roster helper `getPlayersForMatch` still returns
+`phone` for every roster player and — because it compares a null `club_id` to a null
+`home_team` — puts the whole roster on both sides for a pickup row. A reviewer's probes were
+blocked first by the club-membership check and then by the time-slot overlap check, so it could
+not confirm whether a club member can bypass `joinGame`'s guard ladder through it. Same class as
+the fix already applied to its sibling.
+
+**Trigger:** before pickup mode is exposed to real users. *Raised 2026-12-07.*
+
+### Admin authorization is a single boolean
+`auth.players.is_app_admin` — no roles, no scoping, no audit of who granted it. Reporting put
+real moderation power behind that flag: whoever holds it can dismiss reports about real people.
+Used character-for-character as the existing venue admin surface uses it, so this is not a
+regression, and the blast radius is narrow (reads report rows, flips a status, no destructive
+action; `resolved_by`/`resolved_at` are recorded on every resolve). The genuine gap is
+platform-wide: nothing records who granted the flag.
+
+*Deferred 2026-12-05.* **Trigger:** more than one admin, or any dispute about a dismissed report.
+
+## Reliability and moderation
+
+### The 3-report auto-hide is irreversible, so the admin queue has no teeth — OWNER
+`play.pickup_games.hidden_at` has exactly one write site in the codebase and **nothing clears
+it**. An admin who reads all three reports and dismisses every one as baseless has answered the
+queue and the game is still hidden, permanently; the only repair is hand-run DML on production.
+Three colluding players can take an honest host's game out of the feed for good.
+`confirmGameHappened` then reduced the trigger to **three taps on a prompt** rather than three
+deliberate reports, and a `false` → `true` recant does not withdraw the report (deliberate: a
+complaint that reached a human queue should not evaporate because the complainant tapped again,
+and silent self-withdrawal would let a group coordinate a hide, screenshot it and undo it).
+
+Not fixed because the spec says "at 3 or more, set `hidden_at`" and is **silent on ever
+unhiding** — so an unhide is new product behaviour nobody approved, not a defect. The whole-branch
+reviewer disagreed and would put it on the merge list; that disagreement is recorded here
+deliberately.
+
+Recommended shape: clear `hidden_at` when a report is DISMISSED and no OPEN report remains, plus
+an alert to the host. It is self-limiting because the count is OPEN-only — after an unhide the
+score restarts at zero, so each re-hide round costs the attackers a fresh admin review. Fix it
+together with the admin-authorization item above: giving the queue teeth matters more than gating
+it harder.
+
+**OWNER.** *Raised 2026-12-05.*
+
+### A wrongly-taken NO_SHOW is permanent and uncorrectable — OWNER
+Nothing in the codebase ever deletes a `play.reliability_events` row — no correction path, no
+admin tool. When a host marks a player absent by mistake and then corrects it, `played` flips
+back to true but **the strike stays forever**. Two such typos across two games produce exactly
+the 14-day join cooldown that `recordPickupAttendance` was written to avoid, reached by another
+door.
+
+Worth noting how it arose: "never write the event twice" solved event *stacking* by making the
+first write irrevocable, and the irrevocability was never a decision anyone made.
+
+Recommended fix: delete-and-reinsert on the correction path, which wants a
+`UNIQUE (player_id, match_id, kind)` index — partial on `WHERE kind = 'NO_SHOW'`, since
+`LATE_DROP` legitimately repeats across games. That is a migration, plus a judgement about
+whether a host may clear strikes they themselves created.
+
+**OWNER.** *Raised 2026-12-05.*
+
+### One tap can mark n−1 players absent
+`recordPickupAttendance` refuses an empty `presentPlayerIds` (nobody turned up is a game that did
+not happen, not an attendance record), but a host submitting only themselves writes a `NO_SHOW`
+against everyone else — reproduced: 7 rows from an 8-player roster in one call. Moderated by the
+host being identified and audited (`absentPlayerIds` is in the audit details) inside a 24h
+window, but combined with the uncorrectable-strike item above it is the sharpest edge in the
+feature.
+
+**Trigger:** before pickup mode is exposed to real users; wants a corroboration or dispute rule.
+*Raised 2026-12-05.*
+
+### 38 of 42 matches the reliability window counts as "finished" were never played — OWNER
+All three reliability windows share one predicate (`finishedGamePredicate` in
+`graphql/utils/reliability.js`, consumed by the displayed reliability, the join cooldown and the
+host block — unified in `7fcdcde`). It excludes declined, abandoned and cancelled-pickup matches,
+but still counts `MATCH_AWAITING_OPPONENT_RESPONSE` (20 live rows) and `MATCH_TEAM_SELECTION`
+(18) — matches whose kickoff passed while the organiser never advanced them.
+
+This is no longer only an inflated denominator. Because the window keeps the **10 most recent**
+rows, every new unadvanced club match accumulates with a recent kickoff, and ten of them between
+a strike and today silently **evict** that strike from both the cooldown and the host block.
+Nobody has to engineer it. It is the one thing that can make the whole reliability design inert.
+
+One addition to `NON_FINISHED_MATCH_STATUSES` fixes it. **It must not propagate to the two
+look-alike lists** — `NOT_A_LIVE_MATCH` (`PickupModel.js`) and `CLUB_CANCELLED_STATUSES`
+(`gameState.js`) hold the same values today but answer different questions, and unifying them
+would stop live club matches blocking an overlapping join and let players double-book
+themselves. All three sites carry a "do not unify" note as of `d0e7de8`.
+
+**OWNER.** *Raised 2026-12-07.*
+
+### A club open spot's guest takes no NO_SHOW
+The club result path (`recordMatchResult`) writes no `reliability_events` row at all, so a guest
+who fails to turn up for a club open spot costs nothing, while identical behaviour on a pickup
+game costs a strike. A late *leave* does produce a `LATE_DROP` for both (that insert is not gated
+on pickup) — only the no-show at result time is missing.
+
+*Deferred 2026-12-05.* **Trigger:** when club open spots see real guest traffic.
+
+## Feature gaps
+
+### The walk-in in the product plan is unbuildable as specified — OWNER
+`ballers/docs/pickup-mode-plan.md:91` says the host "can add a walk-in by searching app users".
+`recordPickupAttendance` refuses off-roster ids (a host submitting a stranger's id is a bug or an
+attack, and "7 mistyped as 70" would silently mark 7 absent), and the roster write is UPDATE-only
+by design so a host can never seat someone who bypassed `joinGame`'s guard ladder. The backend
+spec is silent on walk-ins, so the gap was invisible until the mutation was built.
+
+Do not loosen `recordPickupAttendance`. Either a separate `addWalkInToPickupGame` that runs
+`joinGame`'s guards, or drop the walk-in.
+
+**OWNER.** *Raised 2026-12-05.*
+
+### Nothing exposes whether the viewer has answered `confirmGameHappened`
+`play.game_confirmations` is written but never read back. The spec itself says "without the row
+the prompt would re-appear forever", which makes a server-side "have I answered?" part of the
+mechanism — a prompt driven only by local state re-appears on reinstall or a second device. Not a
+broken contract today: the client has only `confirmGameHappenedMutation` and selects no
+confirmation state. Recommended shape when the frontend lands: a viewer-scoped field such as
+`myConfirmation` on `PickupGameDetails`.
+
+*Deferred 2026-12-05.*
+
+### No guest roster row exists anywhere, so `isGuest` has no demo data — OWNER
+There are zero `joined_as_guest = true` rows in the database and no pre-existing match carries
+`open_spots`, so the client's `isGuest` work (`MATCH_DETAILS_FIELDS`) has nothing to develop
+against. Seed game 3 cannot supply it: contract §7 asked that row to read "0 of 2" *and* carry a
+guest, which are mutually exclusive on one match because a club spot's filled count counts guests
+only. Suggested fix (~20 lines in `scripts/seed-pickup-games.js`): a second open-spot match with
+one real guest, kept out of `findGames` by kickoff or status so it adds no seventh card —
+`MATCH_DETAILS_FIELDS` is reached by `matchId` anyway.
+
+**OWNER.** *Raised 2026-12-07.*
+
+### The contract's roster counts are unreachable under the real caps
+Contract §7 asks for 38 upcoming non-host roster rows; the new-account cap (2 upcoming joined
+games below 3 finished) makes that impossible from 16 accounts. The seed seats 5 of 45 rows with
+raw SQL, falling back only on `NEW_ACCOUNT_CAP`/`OVERLAPPING_GAME` and counting them separately
+in its output; the no-show cooldown is checked before both, so the fallback can never seat a
+cooled-down or host-removed player. The lever is lowering the spot counts, not loosening the cap.
+
+*Noted 2026-12-07.* Also: no `LATE_DROP` events are seeded, because they are only reachable by
+leaving within 6h of kickoff — clock-dependent and not idempotent.
+
+## Known limits, accepted
+
+- **`findGames` is capped at 200 rows while its facet counts are uncapped**, so above 200
+  matching games the filter chips would exceed the rows shown. The cap is a module constant with
+  no injection surface; capping the facets instead would make them under-report, which is worse.
+  Pagination closes it. (`FEED_ROW_CAP`, `graphql/model/PickupModel.js`.)
+- **`play.reliability_events` has no `UNIQUE (player_id, match_id, kind)` index.** Idempotency
+  rests on three proven layers (call-site guard, `NOT EXISTS`, row lock). The index is the
+  enabler for the uncorrectable-strike fix above.
+- **`UNCONFIRMED_AS_HOST` is written by a single accuser** while *hiding* a game needs three.
+  Deliberate: gating the write on corroboration would discard the record of games where only one
+  or two people complained, which is exactly what an admin reviewing a borderline host wants to
+  see. Nothing reads the kind today, so it is write-only — **whoever adds a rule that reads it
+  must add an admin read at the same time, require corroboration, and exclude the organiser's own
+  confirmation.**
+- **The seed's kickoffs are relative to the moment `--apply` runs, not to read time**, so the six
+  demo games age out. Re-run `scripts/seed-pickup-games.js --apply` to re-anchor them; it is
+  idempotent and re-anchors in place rather than creating new rows.
