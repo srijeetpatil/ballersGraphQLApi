@@ -679,6 +679,11 @@ Recommended fix: delete-and-reinsert on the correction path, which wants a
 `LATE_DROP` legitimately repeats across games. That is a migration, plus a judgement about
 whether a host may clear strikes they themselves created.
 
+*Update 2026-12-07:* half of this is now unblocked. `GamePlayer.played` is exposed, so the
+client can reopen the attendance sheet showing who was marked absent and the host can correct
+the attendance record. What remains is the strike itself: correcting attendance still leaves the
+`reliability_events` row, and clearing it still needs the unique index above.
+
 **OWNER.** *Raised 2026-12-05.*
 
 ### One tap can mark n−1 players absent
